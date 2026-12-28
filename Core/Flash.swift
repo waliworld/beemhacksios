@@ -120,7 +120,7 @@ struct BigUInt {
         return r
     }
 
-    static func modpow(_ base: BigUInt, _ exp: BigUInt, _ mod m: BigUInt) -> BigUInt {
+    static func modpow(_ base: BigUInt, _ exp: BigUInt, mod m: BigUInt) -> BigUInt {
         var result = mod(.one, m)
         let b = mod(base, m)
         var i = exp.bitWidth - 1
