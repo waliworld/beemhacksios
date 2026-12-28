@@ -6,8 +6,33 @@ It needs no Pocket box, browser, desktop service or internet connection during a
 Version 0.2.1 supports **read-only MGU diagnostics** with an MHD Red ENET adapter. It reads the
 head unit's VIN and stored fault codes. It can open a Bimmhacks JSON backup manifest, compare fault
 lists and export a JSON report for the desktop OBD Reports tab. A report contains no coding data.
-This app cannot write to the car, clear faults, install software, or back up or restore coding.
 Physical adapter and vehicle compatibility still need verification.
+
+Version 0.3.0 adds an **Advanced** tab with the same privileged operations as the desktop
+installer: SSH root enrollment, a live coding backup and restore, an MGU Store install over SSH,
+and a flash screen. Each one is gated the same way the desktop tool gates it:
+
+- Every credential (the SSH root key, the enrollment key, the PMO certificate and key, the coding
+  signer key, and the flash security operands) lives only in this app's own Application Support
+  folder, excluded from iCloud/iTunes backup. None is ever bundled with Pocket, committed to this
+  repository, or sent anywhere by Pocket itself. You import your own from Files; removing one from
+  Advanced deletes the file from the device.
+- Without the coding signer key, coding restore refuses outright (a dry run still works, to let
+  you see what it would attempt). Without the SSH root key, Store install refuses. Without the
+  enrollment key and both PMO credentials, SSH enrollment refuses.
+- Flash is a separate screen from the rest of Advanced. It requires typing `FLASH` in capitals
+  before it runs, on top of needing the flash security operands imported.
+- The one-click order (back up, then flash, then restore, then Store install) matches the desktop
+  tool's `ONE_CLICK_STEPS`, though Pocket currently runs each step on its own rather than chaining
+  them automatically.
+
+**This has not yet been bench-tested against a real head unit.** The SSH transport
+(`Core/SSHKitTransport.swift`, built on `Lakr233/SSHKit` for the `ssh-rsa` host key algorithm the
+unit's sshd forces) is new in this release and only compiled and unit-tested in CI so far — it has
+not connected to real hardware. Treat Store install as unverified until you have tried it yourself;
+use the desktop tool if you need it to work today. Root enrollment, coding backup/restore, and
+flash reuse `Core/Enet.swift`'s existing, already-proven ENET client, so those are on firmer ground,
+but still confirm each on a car you can afford to be wrong about before relying on it.
 
 ## Install a development build
 

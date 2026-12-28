@@ -3,7 +3,7 @@ import Network
 
 @MainActor
 final class PocketModel: ObservableObject {
-    enum Page: String { case home, vehicle, reports, backups }
+    enum Page: String { case home, vehicle, reports, backups, advanced }
     enum Selection { case reference, second, manifest, ncd }
     @Published var page: Page = .home
     @Published private(set) var manifest: Report?

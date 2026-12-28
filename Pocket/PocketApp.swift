@@ -23,6 +23,7 @@ private struct ExportFile: FileDocument {
 private struct PocketView: View {
     @Environment(\.scenePhase) private var phase
     @StateObject private var model = PocketModel()
+    @StateObject private var rootStore = RootStoreModel()
     @State private var help = false
     @State private var importing = false
     @State private var selection: PocketModel.Selection = .reference
@@ -32,6 +33,11 @@ private struct PocketView: View {
     @State private var reportScreen = UUID()
     @State private var confirmExport = false
     @State private var document: ExportFile?
+    @State private var importingCredential: PocketCredential?
+    @State private var confirmEnroll = false
+    @State private var confirmStoreInstall = false
+    @State private var confirmRestore = false
+    @State private var showFlash = false
     @FocusState private var editing: Bool
 
     var body: some View {
@@ -41,6 +47,7 @@ private struct PocketView: View {
             reports.id(reportScreen)
                 .tabItem { Label("Reports", systemImage: "doc.text.fill") }.tag(PocketModel.Page.reports)
             backups.tabItem { Label("Backups", systemImage: "archivebox.fill") }.tag(PocketModel.Page.backups)
+            advanced.tabItem { Label("Advanced", systemImage: "wrench.and.screwdriver.fill") }.tag(PocketModel.Page.advanced)
         }
         .onChange(of: model.page) { _ in editing = false }
         .sheet(isPresented: $help) { SetupHelp() }
@@ -52,6 +59,13 @@ private struct PocketView: View {
             case .success(let urls): model.importFiles(urls, as: selection)
             case .failure(let error): model.pickerFailed(selection, error: error)
             }
+        }
+        .fileImporter(isPresented: Binding(get: { importingCredential != nil },
+                                           set: { if !$0 { importingCredential = nil } }),
+                      allowedContentTypes: [.item]) { result in
+            defer { importingCredential = nil }
+            guard let credential = importingCredential, case .success(let url) = result else { return }
+            rootStore.importCredential(credential, from: url)
         }
         .confirmationDialog("This JSON report includes the full VIN and recorded fault codes.",
                             isPresented: $confirmExport, titleVisibility: .visible) {
@@ -241,6 +255,102 @@ private struct PocketView: View {
                 sessionTools
             }
             .navigationTitle("Backups").navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private var advanced: some View {
+        NavigationStack {
+            List {
+                Section("Credentials") {
+                    Text("Every credential below stays only on this device. None is ever included with Pocket. Import your own from Files.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    ForEach(PocketCredential.allCases) { credential in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(credential.title).font(.subheadline.bold())
+                                Text(credential.explanation).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if rootStore.has(credential) {
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                                Button("Remove", role: .destructive) { rootStore.removeCredential(credential) }
+                                    .font(.caption).buttonStyle(.borderless)
+                            } else {
+                                Button("Import") { importingCredential = credential }.buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                }
+
+                Section("Root (SSH enrollment)") {
+                    Text("Activates debug SSH (root) on the head unit over ENET. Needs the enrollment key and both PMO credentials.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if let status = rootStore.enrollStatus { Text(status).font(.subheadline) }
+                    Button("Check enrollment status") { rootStore.checkEnrollment(host: model.target) }
+                        .disabled(model.target.isEmpty || rootStore.busy)
+                    Button("Enroll SSH root access") { confirmEnroll = true }
+                        .disabled(!rootStore.has(.enrollmentKey) || !rootStore.has(.pmoCertificate) || !rootStore.has(.pmoKey) || model.target.isEmpty || rootStore.busy)
+                }
+
+                Section("Store install (over SSH)") {
+                    Text("Builds the MGU Store kit from GitHub and installs it over SSH, exactly as the desktop installer does. Needs the SSH root key, and the unit already enrolled above.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Toggle("Force past a failed coding check", isOn: $rootStore.forceCoding)
+                    Button("Install from the MGU Store") { confirmStoreInstall = true }
+                        .disabled(!rootStore.has(.sshRootKey) || model.target.isEmpty || rootStore.busy)
+                }
+
+                Section("Coding backup and restore") {
+                    Text("Backs up live, then writes that same backup back. Desktop order: back up, then restore. Restore refuses without the coding signer key unless you choose a dry run.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button("Back up coding (live)") { rootStore.backupCoding(host: model.target) }
+                        .disabled(model.target.isEmpty || rootStore.busy)
+                    if rootStore.liveSnapshot != nil {
+                        Label("Backup captured this session.", systemImage: "checkmark.circle").font(.subheadline)
+                        Button("Restore coding (dry run)") { rootStore.restoreCoding(host: model.target, dryRun: true) }
+                            .disabled(rootStore.busy)
+                        Button("Restore coding") { confirmRestore = true }
+                            .disabled(!rootStore.has(.codingSigner) || rootStore.busy)
+                    }
+                    if let report = rootStore.restoreReport {
+                        Text(report.safeForStore ? "Restore complete; CAFD re-established." : "Restore did not fully confirm. See the activity log.")
+                            .font(.footnote).foregroundStyle(report.safeForStore ? .green : .orange)
+                    }
+                }
+
+                Section("Flash (highest risk)") {
+                    Text("Replays recorded flash material onto the MGU. Not reversible if interrupted on a low battery. Bench-test this yourself before trusting it; use the desktop tool until you have.")
+                        .font(.footnote).foregroundStyle(.orange)
+                    Button("Flash…", role: .destructive) { showFlash = true }
+                        .disabled(!rootStore.has(.flashOperands) || model.target.isEmpty || rootStore.busy)
+                }
+
+                if !rootStore.log.isEmpty || rootStore.busy {
+                    Section("Activity") {
+                        if rootStore.busy { HStack { ProgressView(); Text("Working…") } }
+                        ForEach(rootStore.log.suffix(12), id: \.self) { line in
+                            Text(line).font(.footnote.monospaced())
+                        }
+                    }
+                }
+                if let error = rootStore.lastError {
+                    Section { note(error) }
+                }
+            }
+            .navigationTitle("Advanced").navigationBarTitleDisplayMode(.inline)
+            .confirmationDialog("This writes a new SSH certificate to the head unit, activating root access.",
+                                isPresented: $confirmEnroll, titleVisibility: .visible) {
+                Button("Enroll", role: .destructive) { rootStore.enrollSSH(host: model.target) }
+            }
+            .confirmationDialog("This installs apps and tools on the head unit over SSH as root.",
+                                isPresented: $confirmStoreInstall, titleVisibility: .visible) {
+                Button("Install", role: .destructive) { rootStore.installStore(host: model.target) }
+            }
+            .confirmationDialog("This writes coding back to the head unit. A wrong write can leave the HMI partly coded.",
+                                isPresented: $confirmRestore, titleVisibility: .visible) {
+                Button("Restore", role: .destructive) { rootStore.restoreCoding(host: model.target, dryRun: false) }
+            }
+            .sheet(isPresented: $showFlash) { FlashSheet(model: model, rootStore: rootStore) }
         }
     }
 
@@ -472,6 +582,56 @@ private struct CodeList: View {
         List(shown.indices, id: \.self) { index in
             Text(shown[index]).font(.body.monospaced()).textSelection(.enabled)
         }.searchable(text: $filter).navigationTitle(title)
+    }
+}
+
+/// The highest-risk screen in Pocket: replays recorded flash material onto the MGU. Kept
+/// separate from the Advanced list so it needs its own deliberate navigation, a typed
+/// "FLASH" confirmation (not just a tap), and its own VIN/material import, matching how
+/// the desktop tool treats a flash as a distinct, named step rather than a toggle.
+private struct FlashSheet: View {
+    @ObservedObject var model: PocketModel
+    @ObservedObject var rootStore: RootStoreModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var vin = ""
+    @State private var contract = ""
+    @State private var material: [UInt8]?
+    @State private var materialName: String?
+    @State private var confirmationText = ""
+    @State private var importingMaterial = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Material") {
+                    TextField("Contract name (e.g. HU_MGU)", text: $contract).autocorrectionDisabled()
+                    TextField("17-character VIN", text: $vin).textInputAutocapitalization(.characters).autocorrectionDisabled()
+                    Button(materialName ?? "Choose flash image") { importingMaterial = true }
+                    if let materialName { Text(materialName).font(.footnote).foregroundStyle(.secondary) }
+                }
+                Section("Confirm") {
+                    Text("Type FLASH, in capitals, to confirm you understand this writes firmware to the head unit and is not reversible if interrupted on a low battery.")
+                        .font(.footnote).foregroundStyle(.orange)
+                    TextField("FLASH", text: $confirmationText).autocorrectionDisabled().textInputAutocapitalization(.characters)
+                    Button("Flash", role: .destructive) {
+                        guard let material else { return }
+                        rootStore.flash(host: model.target, vin: vin, material: material, contract: contract, confirmationText: confirmationText)
+                        dismiss()
+                    }.disabled(material == nil || vin.count != 17 || contract.isEmpty || confirmationText != "FLASH" || rootStore.busy)
+                }
+            }
+            .navigationTitle("Flash").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Cancel") { dismiss() } }
+            .fileImporter(isPresented: $importingMaterial, allowedContentTypes: [.item]) { result in
+                guard case .success(let url) = result else { return }
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                if let data = try? Data(contentsOf: url) {
+                    material = [UInt8](data)
+                    materialName = url.lastPathComponent
+                }
+            }
+        }
     }
 }
 
