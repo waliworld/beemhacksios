@@ -1,0 +1,13 @@
+.build/
+.swiftpm/
+DerivedData/
+build/
+xcuserdata/
+*.ipa
+*.p12
+*.mobileprovision
+
+# signer credential — personal build only, NEVER commit or bundle
+mgu-sign-key.json
+*.signer-credential
+.bimmhacks/
