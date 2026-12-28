@@ -149,6 +149,27 @@ struct UdsResponse: Equatable {
     }
 }
 
+/// A single awaited flash response (mgu7/hsfz.py `Response`): the final frame (if any),
+/// its decoded UDS payload, the number of 0x78 pending responses seen first, and whether
+/// the wait timed out. `type`/`src`/`dst` are 0 when no frame arrived.
+struct FlashResponse {
+    let frame: HsfzFrame?
+    let payload: UdsResponse?
+    let pending: Int
+    let timeout: Bool
+
+    init(frame: HsfzFrame?, pending: Int, timeout: Bool) {
+        self.frame = frame
+        self.payload = frame.map { UdsResponse($0.payload) }
+        self.pending = pending
+        self.timeout = timeout
+    }
+
+    var type: UInt16 { frame?.type ?? 0 }
+    var src: UInt8 { frame?.src ?? 0 }
+    var dst: UInt8 { frame?.dst ?? 0 }
+}
+
 /// Last diagnostic response in `frames` routed from `src` to `dst` (mgu7/hsfz.py match_response).
 func matchResponse(_ frames: [HsfzFrame], src: UInt8, dst: UInt8 = Enet.tester) -> UdsResponse? {
     var result: UdsResponse?
@@ -438,5 +459,123 @@ final class EnetClient {
     /// Fire-and-forget diagnostic frame (suppressed-response, e.g. tester-present).
     func sendSuppressed(_ dst: UInt8, _ request: [UInt8]) throws {
         try send(HsfzFrame(Enet.typeDiag, Enet.tester, dst, request))
+    }
+
+    // MARK: flash await helpers (mgu7/hsfz.py await_one / await_reset / await_routine)
+
+    /// Route check for a response to a `reqSrc`→`reqDst` request (mgu7/hsfz.py _is_route_ok).
+    private func routeOk(_ frame: HsfzFrame, _ reqSrc: UInt8, _ reqDst: UInt8) -> Bool {
+        if frame.type != Enet.typeDiag || frame.dst != reqSrc { return false }
+        if reqDst != Enet.gateway { return frame.src == reqDst }
+        return frame.src != 0 && frame.src != reqSrc && frame.src != reqDst
+    }
+
+    /// Pop the next buffered frame, or wait for more bytes until `deadline`.
+    /// Returns nil on timeout or when the connection closes with nothing more to parse.
+    private func nextFrame(_ parser: inout HsfzParser, _ queue: inout [HsfzFrame], deadline: TimeInterval) throws -> HsfzFrame? {
+        while true {
+            if !queue.isEmpty { return queue.removeFirst() }
+            cond.lock()
+            if connection == nil { cond.unlock(); return nil }
+            if !inbuf.isEmpty {
+                let chunk = inbuf; inbuf = []
+                cond.unlock()
+                parser.feed(chunk)
+                queue.append(contentsOf: try parser.drain())
+                continue
+            }
+            if closed { cond.unlock(); return nil }
+            let remain = deadline - monoNow()
+            if remain <= 0 { cond.unlock(); return nil }
+            _ = cond.wait(until: Date().addingTimeInterval(remain))
+            cond.unlock()
+        }
+    }
+
+    /// Send one request and wait for a single real response, skipping echo frames and
+    /// counting 0x78 pending responses (mgu7/hsfz.py await_one). The per-response timer
+    /// restarts on every echo and pending response.
+    func awaitOne(_ dst: UInt8, _ request: [UInt8], _ timeoutMs: Int) throws -> FlashResponse {
+        if request.isEmpty { throw HsfzError("A UDS request is required.") }
+        if timeoutMs < 1 { throw HsfzError("timeout must be positive") }
+        try send(HsfzFrame(Enet.typeDiag, Enet.tester, dst, request))
+        var parser = HsfzParser()
+        var queue: [HsfzFrame] = []
+        var pending = 0
+        var deadline = monoNow() + Double(timeoutMs) / 1000.0
+        while true {
+            guard let frame = try nextFrame(&parser, &queue, deadline: deadline) else {
+                return FlashResponse(frame: nil, pending: pending, timeout: true)
+            }
+            if frame.type == Enet.typeEcho { deadline = monoNow() + Double(timeoutMs) / 1000.0; continue }
+            let payload = UdsResponse(frame.payload)
+            if !(payload.isPending && payload.sid == request[0] && routeOk(frame, Enet.tester, dst)) {
+                return FlashResponse(frame: frame, pending: pending, timeout: false)
+            }
+            pending += 1
+            deadline = monoNow() + Double(timeoutMs) / 1000.0
+        }
+    }
+
+    /// Send an ECUReset hard-reset (0x11 0x01) and wait for its response, which must follow
+    /// the echo of our own frame (mgu7/hsfz.py await_reset). Unlike await_one the overall
+    /// timer does not restart, so the whole post-reset wait is bounded by `timeoutMs`.
+    func awaitReset(_ dst: UInt8, _ request: [UInt8], _ timeoutMs: Int) throws -> FlashResponse {
+        if request.count != 2 || request[0] != 0x11 || request[1] != 0x01 {
+            throw HsfzError("An ECUReset hard-reset request is required.")
+        }
+        if timeoutMs < 1 { throw HsfzError("timeout must be positive") }
+        try send(HsfzFrame(Enet.typeDiag, Enet.tester, dst, request))
+        var parser = HsfzParser()
+        var queue: [HsfzFrame] = []
+        var pending = 0
+        var sawEcho = false
+        let deadline = monoNow() + Double(timeoutMs) / 1000.0
+        while true {
+            guard let frame = try nextFrame(&parser, &queue, deadline: deadline) else {
+                return FlashResponse(frame: nil, pending: pending, timeout: true)
+            }
+            if frame.type == Enet.typeEcho {
+                if frame.src == Enet.tester && frame.dst == dst { sawEcho = true }
+                continue
+            }
+            if !sawEcho { continue }
+            if frame.type != Enet.typeDiag || frame.src != dst || frame.dst != Enet.tester { continue }
+            let d = frame.payload
+            if d.count >= 3 && d[0] == 0x7F && d[1] == 0x11 && d[2] == 0x78 { pending += 1; continue }
+            if (d.count >= 2 && d[0] == 0x51 && d[1] == 1) || (d.count >= 3 && d[0] == 0x7F && d[1] == 0x11) {
+                return FlashResponse(frame: frame, pending: pending, timeout: false)
+            }
+        }
+    }
+
+    /// Send a functional RoutineControl (0x31) to the gateway and gather the relayed response
+    /// within the window, preferring a positive 0x71 that echoes the routine id (mgu7/hsfz.py
+    /// await_routine). Used for the flash's functional tail routines.
+    func awaitRoutine(_ request: [UInt8], _ profile: EnetProfile = .flashTail) throws -> FlashResponse {
+        if request.count < 4 || request[0] != 0x31 {
+            throw HsfzError("A RoutineControl request with a routine identifier is required.")
+        }
+        try send(HsfzFrame(Enet.typeDiag, Enet.tester, Enet.gateway, request))
+        let frames: [HsfzFrame]
+        do {
+            frames = try receive(profile)
+        } catch let e as HsfzError where (e.errorDescription ?? "").contains("No diagnostic response") {
+            return FlashResponse(frame: nil, pending: 0, timeout: true)
+        }
+        var positive: HsfzFrame?
+        var negative: HsfzFrame?
+        var pending = 0
+        for f in frames {
+            if f.type != Enet.typeDiag || f.dst != Enet.tester || f.src == 0 || f.src == Enet.tester || f.src == Enet.gateway { continue }
+            let d = f.payload
+            if d.count >= 3 && d[0] == 0x7F && d[1] == request[0] {
+                if d[2] == 0x78 { pending += 1 } else if negative == nil { negative = f }
+            } else if d.count >= 4 && d[0] == 0x71 && d[1] == request[1] && d[2] == request[2] && d[3] == request[3] && positive == nil {
+                positive = f
+            }
+        }
+        guard let chosen = positive ?? negative else { return FlashResponse(frame: nil, pending: pending, timeout: true) }
+        return FlashResponse(frame: chosen, pending: pending, timeout: false)
     }
 }
