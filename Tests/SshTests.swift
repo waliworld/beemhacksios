@@ -54,6 +54,7 @@ final class FakeSSH: SSHTransport {
     var commands: [String] = []
     var lastInput: [UInt8] = []
     var scripted: [String: SSHExecResult] = [:]
+    var defaultStatus: Int32 = 0    // status returned for commands with no scripted result
     private(set) var connected = false
 
     func connect() throws { connected = true }
@@ -62,6 +63,6 @@ final class FakeSSH: SSHTransport {
     func exec(_ command: String, input: [UInt8], capture: Bool) throws -> SSHExecResult {
         commands.append(command)
         lastInput = input
-        return scripted[command] ?? SSHExecResult(status: 0, stdout: [])
+        return scripted[command] ?? SSHExecResult(status: defaultStatus, stdout: [])
     }
 }
