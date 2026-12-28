@@ -18,7 +18,12 @@ jobs:
       - name: Test the offline protocol and report comparison
         run: |
           xcodebuild -version
-          POCKET_FIXTURE="$RUNNER_TEMP/example.json" swift test
+          set +e
+          POCKET_FIXTURE="$RUNNER_TEMP/example.json" swift test 2>&1 | tee "$RUNNER_TEMP/swift-test.log"
+          st=${PIPESTATUS[0]}
+          set -e
+          echo "swift test exit status: $st"
+          [ "$st" -eq 0 ] || exit "$st"
           python3 - "$RUNNER_TEMP/example.json" <<'PY'
           import json, sys
           sample = json.load(open(sys.argv[1]))
@@ -26,6 +31,15 @@ jobs:
           assert set(sample['dtcs']) == {'AABBCC'}
           print('fixture OK')
           PY
+      - name: Capture swift test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: swift-test-log
+          path: ${{ runner.temp }}/swift-test.log
+          if-no-files-found: warn
+          retention-days: 7
       - name: Build and verify unsigned iPhone application
         run: bash build-ipa.sh
         # build-ipa.sh is the real gate: it builds, checks the arm64 slice, lints the
