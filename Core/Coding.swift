@@ -213,6 +213,71 @@ final class CodingProtocol {
         }
         return out
     }
+
+    // MARK: write path (coding RESTORE) — needs a signer
+
+    /// SecurityAccess 27 01 (requestSeed) -> sign -> 27 02 (sendKey). Throws before any
+    /// write if the car refuses the seed or rejects the signature.
+    func securityAccess(_ signer: SecurityAccessSigner) throws {
+        guard let seedResp = try uds([0x27, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]),
+              !seedResp.negative, seedResp.data.count >= 2, seedResp.data[0] == 0x67 else {
+            throw CodingError("SecurityAccess requestSeed (27 01) was refused.")
+        }
+        let seed = Array(seedResp.data[2...])
+        let payload = try signer.sign(seed: seed)
+        guard let keyResp = try uds([0x27, 0x02] + payload),
+              !keyResp.negative, keyResp.data.first == 0x67 else {
+            throw CodingError("SecurityAccess sendKey (27 02) was rejected — the signature the signer returned was not accepted by the car.")
+        }
+    }
+
+    /// Apply coding via the verified sequence: 10 03 / 10 41 / SecurityAccess / 2E per DID /
+    /// finalise (31 01 0F01) / read-back / SVK re-read / short-VIN / 11 01 reset / 14 clear.
+    /// The CAFD lives in the SVK (a different region from the 0x3000 coding DIDs), so a
+    /// positive 2E on every DID does not prove the CAFD was re-established — the caller
+    /// must check cafdVersionsAfter before letting the Store run.
+    func writeCoding(_ didData: [(UInt16, [UInt8])], shortVin: String?, signer: SecurityAccessSigner) throws -> RestoreReport {
+        try session(0x03)
+        try session(0x41)
+        try securityAccess(signer)
+
+        var written: [UInt16] = []
+        var failed: [(did: UInt16, why: String)] = []
+        for (did, data) in didData {
+            let d = Self.didBytes(did)
+            let x = try uds([0x2E] + d + data)
+            if let x, !x.negative, x.data.count >= 3, x.data[0] == 0x6E, Array(x.data[1..<3]) == d {
+                written.append(did)
+            } else {
+                let why = (x?.negative == true) ? String(format: "NRC 0x%02X", x!.nrc) : "unexpected / no reply"
+                failed.append((did, why))
+            }
+        }
+
+        _ = try uds([0x31, 0x01] + Self.didBytes(0x0F01))   // finalise / validate
+
+        let ack = Set(written)
+        for (did, data) in didData where ack.contains(did) {
+            let actual = (try? readDid(did, strict: false)) ?? nil
+            if actual != data { failed.append((did, "coding could not be confirmed by read-back")) }
+        }
+
+        var cafdAfter: [String] = []
+        var cafdVersionsAfter: [String]?
+        if let live = try? Diag.readSvk(client) {
+            let recs = live.allNamed("CAFD").filter { !CodingBackup.isWipedCafd($0.versionHex) }
+            cafdAfter = Array(Set(recs.map { $0.versionHex })).sorted()
+            cafdVersionsAfter = recs.map { cafdLabel($0.versionHex, $0.tripText) }.sorted()
+        }
+
+        if let sv = shortVin, !sv.isEmpty {
+            _ = try? uds([0x2E] + Self.didBytes(0x37FE) + Array(sv.utf8.prefix(7)))
+        }
+        _ = try? uds([0x11, 0x01])                  // ECU hard reset
+        _ = try? uds([0x14, 0xFF, 0xFF, 0xFF])      // clear DTCs
+
+        return RestoreReport(written: written, failed: failed, cafdAfter: cafdAfter, cafdVersionsAfter: cafdVersionsAfter)
+    }
 }
 
 // MARK: - Motorola S-record / .ncd writer (installer/srec.py)
