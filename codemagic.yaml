@@ -1,0 +1,69 @@
+# Codemagic CI for Bimmhacks Pocket (iPhone / iPad).
+# Builds the UNSIGNED IPA and runs the same gates as .github/workflows/pocket-ios.yml,
+# on Codemagic's hosted macOS machines. No Apple account, signing secret or card is
+# needed for this unsigned build — sign the IPA yourself afterwards to install on a device.
+# Free personal tier: mac_mini_m2. Connect the repo at https://codemagic.io and run this workflow.
+workflows:
+  pocket-iphone:
+    name: Pocket iPhone
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: Offline protocol + report comparison tests
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          fixture="$CM_BUILD_DIR/example.json"
+          POCKET_FIXTURE="$fixture" swift test
+          python3 - "$fixture" <<'PY'
+          import json, sys
+          sample = json.load(open(sys.argv[1]))
+          assert sample['module'] == 'MGU' and sample['vin'] == 'WBA12345678901234'
+          assert set(sample['dtcs']) == {'AABBCC'}
+          print('fixture OK')
+          PY
+      - name: Build and verify unsigned iPhone application
+        script: bash build-ipa.sh
+      - name: Offline iPhone navigation + launch on iPad
+        script: |
+          set -euo pipefail
+          tmp="$CM_BUILD_DIR/sim"; mkdir -p "$tmp"
+          app="$tmp/SimBuild/Build/Products/Debug-iphonesimulator/Pocket.app"
+          for family in iPhone iPad; do
+            id=$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          devices = json.load(sys.stdin)["devices"]
+          family = sys.argv[1]
+          versions = sorted((key for key in devices if ".iOS-" in key),
+                            key=lambda key: tuple(map(int, re.findall(r"[0-9]+", key))), reverse=True)
+          for runtime in versions:
+              candidates = [d for d in devices[runtime] if d["name"].startswith(family)]
+              if candidates:
+                  print(next((d for d in candidates if d["name"] == "iPhone 16"), candidates[0])["udid"])
+                  break
+          else:
+              raise SystemExit("No available " + family + " simulator")
+          ' "$family")
+            xcrun simctl boot "$id"
+            if [ "$family" = iPhone ]; then
+              xcodebuild -project Pocket.xcodeproj -scheme Pocket -configuration Debug \
+                -destination "id=$id" -derivedDataPath "$tmp/SimBuild" build
+            fi
+            xcrun simctl bootstatus "$id" -b
+            xcrun simctl install "$id" "$app"
+            xcrun simctl launch "$id" com.waliworld.BimmhacksPocket
+            sleep 6
+            xcrun simctl io "$id" screenshot "$CM_BUILD_DIR/Pocket-$family.png"
+            xcrun simctl terminate "$id" com.waliworld.BimmhacksPocket
+            if [ "$family" = iPhone ]; then
+              xcodebuild -project Pocket.xcodeproj -scheme Pocket -configuration Debug \
+                -destination "id=$id" -derivedDataPath "$tmp/SimBuild" \
+                -parallel-testing-enabled NO test
+            fi
+            xcrun simctl shutdown "$id"
+          done
+    artifacts:
+      - build/Pocket-unsigned.ipa
+      - Pocket-*.png
