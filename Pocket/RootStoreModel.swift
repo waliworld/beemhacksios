@@ -14,7 +14,7 @@ import SwiftUI
 
 @MainActor
 final class RootStoreModel: ObservableObject {
-    @Published var credentials: Set<PocketCredential> = Self.loadPresence()
+    @Published var credentials: Set<PocketCredential> = []
     @Published private(set) var log: [String] = []
     @Published private(set) var busy = false
     @Published private(set) var lastError: String?
@@ -22,6 +22,8 @@ final class RootStoreModel: ObservableObject {
     @Published private(set) var liveSnapshot: CodingSnapshot?
     @Published private(set) var restoreReport: RestoreReport?
     @Published var forceCoding = false
+
+    init() { refreshCredentials() }
 
     private static func loadPresence() -> Set<PocketCredential> {
         Set(PocketCredential.allCases.filter { PocketCredentialStore.isPresent($0) })
