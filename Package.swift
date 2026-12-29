@@ -16,7 +16,7 @@ let package = Package(
         .package(url: "https://github.com/Lakr233/SSHKit.git", from: "0.1.6")
     ],
     targets: [
-        .target(name: "PocketCore", path: "Core", dependencies: [.product(name: "SSHKit", package: "SSHKit")]),
+        .target(name: "PocketCore", dependencies: [.product(name: "SSHKit", package: "SSHKit")], path: "Core"),
         .testTarget(name: "PocketCoreTests", dependencies: ["PocketCore"], path: "Tests")
     ]
 )
