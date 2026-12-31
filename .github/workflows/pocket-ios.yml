@@ -41,10 +41,25 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - name: Build and verify unsigned iPhone application
-        run: bash build-ipa.sh
+        run: |
+          set +e
+          bash build-ipa.sh 2>&1 | tee "$RUNNER_TEMP/build-ipa.log"
+          st=${PIPESTATUS[0]}
+          set -e
+          echo "build-ipa.sh exit status: $st"
+          exit "$st"
         # build-ipa.sh is the real gate: it builds, checks the arm64 slice, lints the
         # plists and verifies the zip. The upload below is best-effort delivery only -
         # it must not red the build when the account's artifact storage quota is full.
+      - name: Capture build-ipa log
+        if: always()
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: build-ipa-log
+          path: ${{ runner.temp }}/build-ipa.log
+          if-no-files-found: warn
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
